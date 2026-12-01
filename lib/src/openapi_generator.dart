@@ -1,3 +1,4 @@
+import 'mcp_oauth.dart';
 import 'mcp_server.dart';
 
 /// Generates a ChatGPT Custom GPT Actions-compatible OpenAPI 3.1.0 schema
@@ -10,6 +11,7 @@ class McpOpenApiGenerator {
     required String serverUrl,
     String basePath = '/mcp',
     bool includeBearerAuth = true,
+    McpOAuthProvider? oauth,
   }) {
     final normalizedBase = _normalizeBasePath(basePath);
     final normalizedUrl = serverUrl.endsWith('/')
@@ -63,7 +65,34 @@ class McpOpenApiGenerator {
       };
     }
 
-    final useAuth = includeBearerAuth && server.authenticator != null;
+    final useBearer = includeBearerAuth && server.authenticator != null;
+    final securitySchemes = <String, dynamic>{};
+    final security = <Map<String, dynamic>>[];
+
+    if (oauth != null) {
+      final prefix = oauth.normalizedPrefix;
+      securitySchemes['OAuth2'] = <String, dynamic>{
+        'type': 'oauth2',
+        'flows': <String, dynamic>{
+          'authorizationCode': <String, dynamic>{
+            'authorizationUrl': '$normalizedUrl$prefix/authorize',
+            'tokenUrl': '$normalizedUrl$prefix/token',
+            'scopes': <String, String>{
+              for (final s in oauth.scopesSupported) s: 'Access $s',
+            },
+          },
+        },
+      };
+      security.add(<String, dynamic>{'OAuth2': oauth.scopesSupported});
+    }
+
+    if (useBearer) {
+      securitySchemes['BearerAuth'] = <String, dynamic>{
+        'type': 'http',
+        'scheme': 'bearer',
+      };
+      security.add(<String, dynamic>{'BearerAuth': <String>[]});
+    }
 
     return <String, dynamic>{
       'openapi': '3.1.0',
@@ -75,19 +104,11 @@ class McpOpenApiGenerator {
       'servers': <Map<String, dynamic>>[
         <String, dynamic>{'url': normalizedUrl},
       ],
-      if (useAuth)
+      if (securitySchemes.isNotEmpty)
         'components': <String, dynamic>{
-          'securitySchemes': <String, dynamic>{
-            'BearerAuth': <String, dynamic>{
-              'type': 'http',
-              'scheme': 'bearer',
-            },
-          },
+          'securitySchemes': securitySchemes,
         },
-      if (useAuth)
-        'security': <Map<String, dynamic>>[
-          <String, dynamic>{'BearerAuth': <String>[]},
-        ],
+      if (security.isNotEmpty) 'security': security,
       'paths': paths,
     };
   }

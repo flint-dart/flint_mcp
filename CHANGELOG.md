@@ -1,5 +1,11 @@
 # Changelog
 
+## 0.2.0 - 2026-12-01
+
+- Added built-in **OAuth 2.1 + PKCE (`McpOAuthProvider`)** so ChatGPT users can click **Connect**, sign in on your Flint Dart app, and redirect straight back to ChatGPT without copying API keys.
+- Added RFC 9728 Protected Resource Metadata (`/.well-known/oauth-protected-resource`), RFC 8414 Authorization Server Metadata (`/.well-known/oauth-authorization-server`), RFC 7591 Dynamic Client Registration (`/oauth/register`), PKCE `S256` `/oauth/authorize` + `/oauth/token`, and `WWW-Authenticate` challenge headers.
+- Updated `McpOpenApiGenerator` to emit OAuth2 `authorizationCode` security schemes when `oauth` is configured.
+
 ## 0.1.0 - 2026-12-01
 
 - Initial release of `flint_mcp`.
