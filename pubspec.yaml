@@ -1,0 +1,23 @@
+name: flint_mcp
+description: Build Model Context Protocol (MCP) servers and ChatGPT Custom GPT Actions directly inside Flint Dart applications.
+version: 0.1.0
+homepage: https://flintdart.dev
+repository: https://github.com/flint-dart/flint_mcp
+issue_tracker: https://github.com/flint-dart/flint_mcp/issues
+license: MIT
+topics:
+  - mcp
+  - chatgpt
+  - ai
+  - flint
+  - dart
+
+environment:
+  sdk: '>=3.2.0 <4.0.0'
+
+dependencies:
+  flint_dart: ^1.6.5
+
+dev_dependencies:
+  lints: ^5.0.0
+  test: ^1.24.0
