@@ -1,4 +1,75 @@
 import 'dart:async';
+import 'dart:convert';
+import 'dart:math';
+
+import 'package:crypto/crypto.dart';
+
+/// Generated MCP API key pair for storing hashed keys in a database.
+///
+/// Show [rawKey] to the user once at creation time, store [keyPrefix] for
+/// display in admin UIs, and persist only [keyHash] (SHA-256).
+class McpApiKeyPair {
+  const McpApiKeyPair({
+    required this.rawKey,
+    required this.keyPrefix,
+    required this.keyHash,
+  });
+
+  final String rawKey;
+  final String keyPrefix;
+  final String keyHash;
+}
+
+/// Cryptographic helpers for generating, hashing, and verifying MCP API keys.
+class McpApiKey {
+  McpApiKey._();
+
+  static final Random _random = Random.secure();
+
+  /// Generates a high-entropy prefixed API key (e.g. `phr_live_<36-hex-chars>`).
+  static McpApiKeyPair generate({
+    String prefix = 'mcp_live',
+    int randomBytes = 18,
+    int displayPrefixLength = 14,
+  }) {
+    if (randomBytes < 16) {
+      throw ArgumentError.value(
+        randomBytes,
+        'randomBytes',
+        'Must be at least 16 bytes for adequate entropy.',
+      );
+    }
+    final cleanPrefix = prefix.trim().replaceAll(RegExp(r'_+$'), '');
+    final bytes = List<int>.generate(randomBytes, (_) => _random.nextInt(256));
+    final hex = bytes.map((b) => b.toRadixString(16).padLeft(2, '0')).join();
+    final rawKey = cleanPrefix.isEmpty ? hex : '${cleanPrefix}_$hex';
+    final keyPrefix = rawKey.length <= displayPrefixLength
+        ? rawKey
+        : rawKey.substring(0, displayPrefixLength);
+    return McpApiKeyPair(
+      rawKey: rawKey,
+      keyPrefix: keyPrefix,
+      keyHash: hash(rawKey),
+    );
+  }
+
+  /// Computes a SHA-256 hex digest of a raw API key for safe DB storage/lookup.
+  static String hash(String rawKey) {
+    return sha256.convert(utf8.encode(rawKey.trim())).toString();
+  }
+
+  /// Constant-time verification of [rawKey] against a stored SHA-256 [expectedHash].
+  static bool verifyHash(String rawKey, String expectedHash) {
+    final actual = utf8.encode(hash(rawKey));
+    final expected = utf8.encode(expectedHash.trim().toLowerCase());
+    if (actual.length != expected.length) return false;
+    var diff = 0;
+    for (var i = 0; i < actual.length; i++) {
+      diff |= actual[i] ^ expected[i];
+    }
+    return diff == 0;
+  }
+}
 
 /// Authenticated caller identity attached to an MCP or Action request.
 class McpPrincipal {

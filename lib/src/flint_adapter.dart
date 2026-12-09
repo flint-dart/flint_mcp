@@ -16,6 +16,11 @@ extension McpFlintAdapter on McpServer {
   ///    - `POST <path>` (JSON-RPC 2.0 MCP endpoint)
   ///    - `GET <path>` (Server metadata & health)
   ///    - `DELETE <path>` (Close MCP session)
+  ///    - Optional `POST/GET/DELETE/OPTIONS <path>/:token` when
+  ///      [allowPathToken] is `true` (for MCP clients that cannot set custom
+  ///      `Authorization` headers)
+  ///    - Optional `?<queryTokenParam>=<token>` fallback when
+  ///      [allowQueryToken] is `true`
   /// 2. **ChatGPT Custom GPT Actions (OpenAPI 3.1)** (when [enableOpenApiActions] is true):
   ///    - `GET <path>/openapi.json` (Auto-generated OpenAPI 3.1 schema)
   ///    - `POST <path>/actions/:toolName` (REST endpoint per registered tool)
@@ -33,6 +38,10 @@ extension McpFlintAdapter on McpServer {
     McpOAuthProvider? oauth,
     bool enableOpenApiActions = true,
     bool enableCors = true,
+    bool allowPathToken = false,
+    bool allowQueryToken = false,
+    String queryTokenParam = 'token',
+    bool includeToolsInDiscovery = true,
   }) {
     final basePath = _normalizePath(path);
 
@@ -45,11 +54,11 @@ extension McpFlintAdapter on McpServer {
       );
       res.raw.headers.set(
         'Access-Control-Allow-Headers',
-        'Content-Type, Authorization, X-API-Key, Mcp-Session-Id, Accept',
+        'Content-Type, Authorization, X-API-Key, Mcp-Session-Id, Mcp-Protocol-Version, Accept',
       );
       res.raw.headers.set(
         'Access-Control-Expose-Headers',
-        'Mcp-Session-Id, WWW-Authenticate',
+        'Mcp-Session-Id, Mcp-Protocol-Version, WWW-Authenticate',
       );
     }
 
@@ -61,6 +70,38 @@ extension McpFlintAdapter on McpServer {
         }
       });
       return map;
+    }
+
+    Map<String, String> applyTokenOverrides(
+      Map<String, String> headers,
+      Request req, {
+      String? pathToken,
+    }) {
+      String? token;
+      if (allowPathToken && pathToken != null && pathToken.trim().isNotEmpty) {
+        try {
+          token = Uri.decodeComponent(pathToken.trim());
+        } catch (_) {
+          token = pathToken.trim();
+        }
+      } else if (allowQueryToken) {
+        final q = req.queryParam(queryTokenParam)?.trim();
+        if (q != null && q.isNotEmpty) {
+          token = q;
+        }
+      }
+      if (token == null || token.isEmpty) return headers;
+
+      final merged = Map<String, String>.from(headers);
+      if (!merged.containsKey('authorization') ||
+          merged['authorization']!.trim().isEmpty) {
+        merged['authorization'] = 'Bearer $token';
+      }
+      if (!merged.containsKey('x-api-key') ||
+          merged['x-api-key']!.trim().isEmpty) {
+        merged['x-api-key'] = token;
+      }
+      return merged;
     }
 
     String resolvePublicUrl(Request req) {
@@ -111,14 +152,7 @@ extension McpFlintAdapter on McpServer {
       );
     }
 
-    // CORS preflight for MCP endpoint
-    app.route('OPTIONS', basePath, (Request req, Response res) async {
-      applyCors(res);
-      return res.status(HttpStatus.noContent).send('');
-    });
-
-    // GET /mcp -> Server discovery / health
-    app.get(basePath, (Request req, Response res) async {
+    Future<Response> handleDiscoveryGet(Request req, Response res) async {
       applyCors(res);
       final url = resolvePublicUrl(req);
       return res.json(<String, dynamic>{
@@ -126,34 +160,57 @@ extension McpFlintAdapter on McpServer {
         'version': version,
         if (description != null) 'description': description,
         'protocolVersion': protocolVersion,
+        'supportedProtocolVersions': supportedProtocolVersions,
         'transport': 'streamable-http',
         'toolsCount': tools.length,
         'resourcesCount': resources.length,
+        'resourceTemplatesCount': resourceTemplates.length,
         'promptsCount': prompts.length,
+        if (includeToolsInDiscovery)
+          'tools': tools
+              .map(
+                (t) => <String, dynamic>{
+                  'name': t.name,
+                  'description': t.description,
+                  if (t.annotations != null)
+                    'annotations': t.annotations!.toJson(),
+                },
+              )
+              .toList(),
         if (enableOpenApiActions) 'openapiUrl': '$url$basePath/openapi.json',
         if (oauth != null)
           'oauthMetadataUrl': '$url/.well-known/oauth-authorization-server',
       });
-    });
+    }
 
-    // DELETE /mcp -> Close MCP session
-    app.delete(basePath, (Request req, Response res) async {
+    Future<Response> handleSessionDelete(Request req, Response res) async {
       applyCors(res);
       final headers = extractHeaders(req);
       closeSession(headers['mcp-session-id']);
       return res.status(HttpStatus.noContent).send('');
-    });
+    }
 
-    // POST /mcp -> Streamable HTTP JSON-RPC 2.0 MCP endpoint
-    app.post(basePath, (Request req, Response res) async {
+    Future<Response> handleMcpPost(
+      Request req,
+      Response res, {
+      String? pathToken,
+    }) async {
       applyCors(res);
-      final headers = extractHeaders(req);
+      final rawHeaders = extractHeaders(req);
+      final headers = applyTokenOverrides(
+        rawHeaders,
+        req,
+        pathToken: pathToken,
+      );
+
+      final rawBody = await req.body();
       final auth = await authenticateRequest(headers);
       if (!auth.isAuthenticated) {
         setWwwAuthenticate(res, req);
+        final requestId = _extractFirstRpcId(rawBody);
         return res.status(HttpStatus.unauthorized).json(<String, dynamic>{
           'jsonrpc': '2.0',
-          'id': null,
+          'id': requestId,
           'error': <String, dynamic>{
             'code': -32001,
             'message': auth.errorMessage ?? 'Unauthorized',
@@ -163,9 +220,8 @@ extension McpFlintAdapter on McpServer {
 
       dynamic payload;
       try {
-        final rawBody = await req.body();
         if (rawBody.trim().isEmpty) {
-          return res.status(HttpStatus.badRequest).json(<String, dynamic>{
+          return await res.status(HttpStatus.badRequest).json(<String, dynamic>{
             'jsonrpc': '2.0',
             'id': null,
             'error': <String, dynamic>{
@@ -187,9 +243,7 @@ extension McpFlintAdapter on McpServer {
       }
 
       var sessionId = headers['mcp-session-id'];
-      if (sessionId == null &&
-          payload is Map<String, dynamic> &&
-          payload['method'] == 'initialize') {
+      if (sessionId == null && _containsInitializeMethod(payload)) {
         sessionId = createSession();
       }
       if (sessionId != null) {
@@ -203,10 +257,33 @@ extension McpFlintAdapter on McpServer {
       );
 
       final result = await handleJsonRpc(payload, context: ctx);
+
+      final negotiatedHeaderVersion =
+          _extractNegotiatedProtocolVersion(result) ??
+              negotiateProtocolVersion(headers['mcp-protocol-version']);
+      res.raw.headers.set('Mcp-Protocol-Version', negotiatedHeaderVersion);
+
       if (result == null) {
         return res.status(HttpStatus.accepted).send('');
       }
       return res.json(result);
+    }
+
+    // CORS preflight for MCP endpoint
+    app.route('OPTIONS', basePath, (Request req, Response res) async {
+      applyCors(res);
+      return res.status(HttpStatus.noContent).send('');
+    });
+
+    // GET /mcp -> Server discovery / health
+    app.get(basePath, handleDiscoveryGet);
+
+    // DELETE /mcp -> Close MCP session
+    app.delete(basePath, handleSessionDelete);
+
+    // POST /mcp -> Streamable HTTP JSON-RPC 2.0 MCP endpoint
+    app.post(basePath, (Request req, Response res) async {
+      return handleMcpPost(req, res);
     });
 
     if (enableOpenApiActions) {
@@ -232,7 +309,7 @@ extension McpFlintAdapter on McpServer {
       // POST /mcp/actions/:toolName -> ChatGPT Custom GPT REST action execution
       app.post('$basePath/actions/:toolName', (Request req, Response res) async {
         applyCors(res);
-        final headers = extractHeaders(req);
+        final headers = applyTokenOverrides(extractHeaders(req), req);
         final auth = await authenticateRequest(headers);
         if (!auth.isAuthenticated) {
           setWwwAuthenticate(res, req);
@@ -272,6 +349,23 @@ extension McpFlintAdapter on McpServer {
           if (result.structuredContent != null)
             'structuredContent': result.structuredContent,
         });
+      });
+    }
+
+    // Optional path-token MCP routes (registered after static /openapi.json & /actions/:toolName)
+    if (allowPathToken) {
+      app.route('OPTIONS', '$basePath/:token',
+          (Request req, Response res) async {
+        applyCors(res);
+        return res.status(HttpStatus.noContent).send('');
+      });
+      app.get('$basePath/:token', (Request req, Response res) async {
+        return handleDiscoveryGet(req, res);
+      });
+      app.delete('$basePath/:token', handleSessionDelete);
+      app.post('$basePath/:token', (Request req, Response res) async {
+        final token = req.param('token');
+        return handleMcpPost(req, res, pathToken: token);
       });
     }
 
@@ -324,13 +418,13 @@ extension McpFlintAdapter on McpServer {
         final rawBody = await req.body();
         final decoded = jsonDecode(rawBody);
         if (decoded is! Map) {
-          return res.status(HttpStatus.badRequest).json(<String, dynamic>{
+          return await res.status(HttpStatus.badRequest).json(<String, dynamic>{
             'error': 'invalid_client_metadata',
             'error_description': 'Request body must be a JSON object.',
           });
         }
         final created = oauth.registerClient(Map<String, dynamic>.from(decoded));
-        return res.status(HttpStatus.created).json(created);
+        return await res.status(HttpStatus.created).json(created);
       } catch (e) {
         return res.status(HttpStatus.badRequest).json(<String, dynamic>{
           'error': 'invalid_client_metadata',
@@ -462,7 +556,8 @@ extension McpFlintAdapter on McpServer {
       final rawAuth = headers['authorization']?.trim() ?? '';
       if (rawAuth.toLowerCase().startsWith('basic ')) {
         try {
-          final decoded = utf8.decode(base64.decode(rawAuth.substring(6).trim()));
+          final decoded =
+              utf8.decode(base64.decode(rawAuth.substring(6).trim()));
           final idx = decoded.indexOf(':');
           if (idx > 0) {
             clientId ??= Uri.decodeComponent(decoded.substring(0, idx));
@@ -482,11 +577,51 @@ extension McpFlintAdapter on McpServer {
           codeVerifier: params['code_verifier'],
           refreshToken: params['refresh_token'],
         );
-        return res.json(tokens);
+        return await res.json(tokens);
       } catch (e) {
         return res.status(HttpStatus.badRequest).json(formatOAuthError(e));
       }
     });
+  }
+
+  static dynamic _extractFirstRpcId(String rawBody) {
+    final trimmed = rawBody.trim();
+    if (trimmed.isEmpty) return null;
+    try {
+      final decoded = jsonDecode(trimmed);
+      if (decoded is Map) return decoded['id'];
+      if (decoded is List && decoded.isNotEmpty && decoded.first is Map) {
+        return (decoded.first as Map)['id'];
+      }
+    } catch (_) {}
+    return null;
+  }
+
+  static bool _containsInitializeMethod(dynamic payload) {
+    if (payload is Map) {
+      return payload['method'] == 'initialize';
+    }
+    if (payload is List) {
+      return payload.any(
+        (item) => item is Map && item['method'] == 'initialize',
+      );
+    }
+    return false;
+  }
+
+  static String? _extractNegotiatedProtocolVersion(dynamic result) {
+    if (result is Map) {
+      final r = result['result'];
+      if (r is Map && r['protocolVersion'] is String) {
+        return r['protocolVersion'] as String;
+      }
+    } else if (result is List) {
+      for (final item in result) {
+        final v = _extractNegotiatedProtocolVersion(item);
+        if (v != null) return v;
+      }
+    }
+    return null;
   }
 
   static Future<Map<String, String>> _parseFormOrJsonBody(Request req) async {
@@ -506,7 +641,10 @@ extension McpFlintAdapter on McpServer {
     return Uri.splitQueryString(trimmed);
   }
 
-  static String _appendQueryParams(String baseUrl, Map<String, String> params) {
+  static String _appendQueryParams(
+    String baseUrl,
+    Map<String, String> params,
+  ) {
     final uri = Uri.parse(baseUrl);
     final merged = Map<String, String>.from(uri.queryParameters)..addAll(params);
     return uri.replace(queryParameters: merged).toString();

@@ -1,3 +1,4 @@
+import 'dart:async';
 import 'dart:convert';
 import 'dart:io';
 
@@ -438,6 +439,335 @@ void main() {
           as Map<String, dynamic>;
       expect(mcpBody['result']['structuredContent']['sum'], 42);
       expect(mcpBody['result']['structuredContent']['caller'], 'user_99');
+    });
+  });
+
+  group('MCP 2025-06-18 standard features & ergonomics', () {
+    test('negotiates protocolVersion and builds dynamic per-tenant instructions',
+        () async {
+      final mcp = McpServer(
+        name: 'pulsehr-mcp',
+        version: '1.1.0',
+        instructionsBuilder: (ctx) {
+          final org = ctx.principal?.metadata['org'] ?? 'Default';
+          return 'Connected to $org as ${ctx.principal?.name ?? 'Guest'}';
+        },
+      );
+
+      const ctx = McpToolContext(
+        principal: McpPrincipal(
+          id: 'admin_1',
+          name: 'Ademola',
+          metadata: {'org': 'Eulogia'},
+        ),
+      );
+
+      final initLatest = await mcp.handleJsonRpc(
+        {
+          'jsonrpc': '2.0',
+          'id': 1,
+          'method': 'initialize',
+          'params': {'protocolVersion': '2025-06-18'},
+        },
+        context: ctx,
+      ) as Map<String, dynamic>;
+      expect(initLatest['result']['protocolVersion'], '2025-06-18');
+      expect(
+        initLatest['result']['instructions'],
+        'Connected to Eulogia as Ademola',
+      );
+
+      final initLegacy = await mcp.handleJsonRpc({
+        'jsonrpc': '2.0',
+        'id': 2,
+        'method': 'initialize',
+        'params': {'protocolVersion': '2024-11-05'},
+      }) as Map<String, dynamic>;
+      expect(initLegacy['result']['protocolVersion'], '2024-11-05');
+
+      final initUnknown = await mcp.handleJsonRpc({
+        'jsonrpc': '2.0',
+        'id': 3,
+        'method': 'initialize',
+        'params': {'protocolVersion': '2099-01-01'},
+      }) as Map<String, dynamic>;
+      expect(initUnknown['result']['protocolVersion'], '2025-03-26');
+    });
+
+    test('supports resource templates (resources/templates/list & dynamic read)',
+        () async {
+      final mcp = McpServer(name: 'tpl-mcp', version: '1.0.0');
+      mcp.resourceTemplate(
+        uriTemplate: 'pulsehr://tasks/{taskId}',
+        name: 'Task Detail',
+        description: 'Reads a single task by ID',
+        reader: (ctx, params) => jsonEncode({
+          'taskId': params['taskId'],
+          'caller': ctx.principal?.id,
+        }),
+      );
+
+      final listRes = await mcp.handleJsonRpc({
+        'jsonrpc': '2.0',
+        'id': 1,
+        'method': 'resources/templates/list',
+      }) as Map<String, dynamic>;
+      final templates = listRes['result']['resourceTemplates'] as List;
+      expect(templates.length, 1);
+      expect(templates.first['uriTemplate'], 'pulsehr://tasks/{taskId}');
+
+      final readRes = await mcp.handleJsonRpc(
+        {
+          'jsonrpc': '2.0',
+          'id': 2,
+          'method': 'resources/read',
+          'params': {'uri': 'pulsehr://tasks/task%2042'},
+        },
+        context: const McpToolContext(principal: McpPrincipal(id: 'u7')),
+      ) as Map<String, dynamic>;
+      final decoded = jsonDecode(
+        readRes['result']['contents'][0]['text'] as String,
+      ) as Map<String, dynamic>;
+      expect(decoded['taskId'], 'task 42');
+      expect(decoded['caller'], 'u7');
+    });
+
+    test('validates JSON Schema types/ranges, cleans empty optional strings, enforces scopes, and emits audit events',
+        () async {
+      final events = <McpToolCallEvent>[];
+      final mcp = McpServer(
+        name: 'strict-mcp',
+        version: '1.0.0',
+        cleanEmptyOptionalStrings: true,
+        onToolCall: events.add,
+      );
+
+      mcp.tool(
+        name: 'update_task',
+        description: 'Updates a task.',
+        requiredScopes: ['tasks:write'],
+        preserveEmptyArgKeys: ['dueDate'],
+        inputSchema: McpSchema.object(
+          {
+            'taskId': McpSchema.string(minLength: 2),
+            'priority': McpSchema.string(enumValues: ['LOW', 'HIGH']),
+            'hours': McpSchema.number(minimum: 0.5, maximum: 40),
+            'dueDate': McpSchema.string(),
+          },
+          required: ['taskId'],
+        ),
+        handler: (ctx, args) => McpToolResult.json(args),
+      );
+
+      // Missing scope
+      final forbidden = await mcp.callTool(
+        'update_task',
+        {'taskId': 't1'},
+        context: const McpToolContext(
+          principal: McpPrincipal(id: 'u1', scopes: ['tasks:read']),
+        ),
+      );
+      expect(forbidden.isError, isTrue);
+      expect(forbidden.content.first['text'], contains('tasks:write'));
+
+      const adminCtx = McpToolContext(
+        principal: McpPrincipal(id: 'u1', scopes: ['tasks:write']),
+      );
+
+      // Invalid enum & range
+      final badEnum = await mcp.callTool(
+        'update_task',
+        {'taskId': 't1', 'priority': 'CRITICAL'},
+        context: adminCtx,
+      );
+      expect(badEnum.isError, isTrue);
+
+      final badRange = await mcp.callTool(
+        'update_task',
+        {'taskId': 't1', 'hours': 99.5},
+        context: adminCtx,
+      );
+      expect(badRange.isError, isTrue);
+
+      // Strips empty optional `priority` while preserving `dueDate: ""`
+      final ok = await mcp.callTool(
+        'update_task',
+        {'taskId': 't1', 'priority': '   ', 'dueDate': '', 'hours': 4.5},
+        context: adminCtx,
+      );
+      expect(ok.isError, isFalse);
+      expect(ok.structuredContent!.containsKey('priority'), isFalse);
+      expect(ok.structuredContent!['dueDate'], '');
+      expect(ok.structuredContent!['hours'], 4.5);
+      expect(events.length, 1);
+      expect(events.first.toolName, 'update_task');
+    });
+
+    test('generates and verifies SHA-256 prefixed API keys', () {
+      final pair = McpApiKey.generate(prefix: 'phr_live');
+      expect(pair.rawKey, startsWith('phr_live_'));
+      expect(pair.keyPrefix, pair.rawKey.substring(0, 14));
+      expect(pair.keyHash.length, 64);
+      expect(McpApiKey.verifyHash(pair.rawKey, pair.keyHash), isTrue);
+      expect(McpApiKey.verifyHash('${pair.rawKey}x', pair.keyHash), isFalse);
+    });
+
+    test('supports path-token, query-token, Mcp-Protocol-Version header, and 401 RPC id without breaking OpenAPI routes',
+        () async {
+      final keyPair = McpApiKey.generate(prefix: 'phr_live');
+      final app = Flint(withDefaultMiddleware: false);
+      final mcp = _createTestServer(
+        authenticator: McpAuth.apiKey((key) {
+          if (McpApiKey.verifyHash(key, keyPair.keyHash)) {
+            return const McpPrincipal(id: 'org_admin');
+          }
+          return null;
+        }),
+      );
+      mcp.mountOnFlint(
+        app,
+        path: '/mcp',
+        allowPathToken: true,
+        allowQueryToken: true,
+      );
+
+      final httpServer =
+          await HttpServer.bind(InternetAddress.loopbackIPv4, 0);
+      final port = httpServer.port;
+      httpServer.listen((req) => app.handleRequest(req));
+      final httpClient = HttpClient();
+
+      try {
+        // 1. 401 preserves JSON-RPC id
+        final unauthReq =
+            await httpClient.postUrl(Uri.parse('http://127.0.0.1:$port/mcp'));
+        unauthReq.headers.contentType = ContentType.json;
+        unauthReq.write(
+          jsonEncode({'jsonrpc': '2.0', 'id': 'req-401', 'method': 'ping'}),
+        );
+        final unauthRes = await unauthReq.close();
+        expect(unauthRes.statusCode, HttpStatus.unauthorized);
+        final unauthBody = jsonDecode(await utf8.decoder.bind(unauthRes).join())
+            as Map<String, dynamic>;
+        expect(unauthBody['id'], 'req-401');
+
+        // 2. Path token auth: POST /mcp/<token>
+        final pathReq = await httpClient.postUrl(
+          Uri.parse('http://127.0.0.1:$port/mcp/${keyPair.rawKey}'),
+        );
+        pathReq.headers.contentType = ContentType.json;
+        pathReq.write(
+          jsonEncode({
+            'jsonrpc': '2.0',
+            'id': 11,
+            'method': 'initialize',
+            'params': {'protocolVersion': '2025-06-18'},
+          }),
+        );
+        final pathRes = await pathReq.close();
+        expect(pathRes.statusCode, HttpStatus.ok);
+        expect(pathRes.headers.value('mcp-protocol-version'), '2025-06-18');
+        final pathBody = jsonDecode(await utf8.decoder.bind(pathRes).join())
+            as Map<String, dynamic>;
+        expect(pathBody['result']['protocolVersion'], '2025-06-18');
+
+        // 3. Query token auth: POST /mcp?token=<token>
+        final queryReq = await httpClient.postUrl(
+          Uri.parse('http://127.0.0.1:$port/mcp?token=${keyPair.rawKey}'),
+        );
+        queryReq.headers.contentType = ContentType.json;
+        queryReq.write(
+          jsonEncode({
+            'jsonrpc': '2.0',
+            'id': 12,
+            'method': 'tools/call',
+            'params': {
+              'name': 'add_numbers',
+              'arguments': {'a': 3, 'b': 4},
+            },
+          }),
+        );
+        final queryRes = await queryReq.close();
+        expect(queryRes.statusCode, HttpStatus.ok);
+        final queryBody = jsonDecode(await utf8.decoder.bind(queryRes).join())
+            as Map<String, dynamic>;
+        expect(queryBody['result']['structuredContent']['caller'], 'org_admin');
+
+        // 4. Static /mcp/openapi.json still resolves cleanly with allowPathToken=true
+        final specReq = await httpClient.getUrl(
+          Uri.parse('http://127.0.0.1:$port/mcp/openapi.json'),
+        );
+        final specRes = await specReq.close();
+        expect(specRes.statusCode, HttpStatus.ok);
+        final specBody = jsonDecode(await utf8.decoder.bind(specRes).join())
+            as Map<String, dynamic>;
+        expect(specBody['openapi'], '3.1.0');
+
+        // 5. Discovery GET /mcp includes supportedProtocolVersions and tools
+        final getReq =
+            await httpClient.getUrl(Uri.parse('http://127.0.0.1:$port/mcp'));
+        final getRes = await getReq.close();
+        expect(getRes.statusCode, HttpStatus.ok);
+        final getBody = jsonDecode(await utf8.decoder.bind(getRes).join())
+            as Map<String, dynamic>;
+        expect(getBody['supportedProtocolVersions'], contains('2025-06-18'));
+        expect((getBody['tools'] as List).length, 2);
+      } finally {
+        httpClient.close(force: true);
+        await httpServer.close(force: true);
+      }
+    });
+
+    test('authenticates stdio transport via apiKey and rejects invalid keys',
+        () async {
+      final mcp = _createTestServer(
+        authenticator: McpAuth.apiKey(
+          (k) => k == 'stdio-key-1' ? const McpPrincipal(id: 'stdio_user') : null,
+        ),
+      );
+
+      // Invalid key fails fast
+      await expectLater(
+        mcp.serveStdio(
+          input: const Stream<List<int>>.empty(),
+          apiKey: 'wrong-key',
+        ),
+        throwsA(isA<McpStdioAuthException>()),
+      );
+
+      // Valid key injects principal into tool calls
+      final inputController = StreamController<List<int>>();
+      final outLines = <String>[];
+      final outController = StreamController<List<int>>();
+      outController.stream.transform(utf8.decoder).listen(outLines.add);
+      final sink = IOSink(outController.sink);
+
+      final serveFuture = mcp.serveStdio(
+        input: inputController.stream,
+        output: sink,
+        apiKey: 'stdio-key-1',
+      );
+
+      inputController.add(
+        utf8.encode(
+          '${jsonEncode({
+            'jsonrpc': '2.0',
+            'id': 1,
+            'method': 'tools/call',
+            'params': {
+              'name': 'add_numbers',
+              'arguments': {'a': 5, 'b': 6},
+            },
+          })}\n',
+        ),
+      );
+      await inputController.close();
+      await serveFuture;
+      await sink.close();
+
+      final decoded = jsonDecode(outLines.join().trim()) as Map<String, dynamic>;
+      expect(decoded['result']['structuredContent']['sum'], 11);
+      expect(decoded['result']['structuredContent']['caller'], 'stdio_user');
     });
   });
 }

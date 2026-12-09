@@ -1,5 +1,15 @@
 # Changelog
 
+## 0.3.0 - 2026-12-09
+
+- Added **MCP protocol version negotiation** (`2025-06-18`, `2025-03-26`, `2024-11-05`) with `Mcp-Protocol-Version` response/CORS headers.
+- Added **dynamic per-tenant `instructionsBuilder`** on `McpServer` for `initialize` responses.
+- Added **Resource Templates** (`mcp.resourceTemplate(...)`, `resources/templates/list`, and template-aware `resources/read`).
+- Added **JSON Schema argument validation** (`type`, `enum`, `minimum`/`maximum`, `minLength`/`maxLength`, `minItems`/`maxItems`, `additionalProperties`), optional **`cleanEmptyOptionalStrings`** with per-tool `preserveEmptyArgKeys` (`McpArgs.clean`), **per-tool `requiredScopes`**, and **`onToolCall` audit observer**.
+- Added **`McpApiKey`** helper (`generate`, `hash`, constant-time `verifyHash`) for SHA-256 prefixed API keys.
+- Added opt-in **URL path-token (`allowPathToken`)** and **query-token (`allowQueryToken`)** auth in `mountOnFlint`, JSON-RPC `id` preservation on `401` responses, and expanded `GET /mcp` discovery metadata.
+- Added **authenticated `serveStdio`** (`principal`, `apiKey`, `bearerToken`, `McpStdioAuthException`) for local CLI/desktop clients.
+
 ## 0.2.0 - 2026-12-01
 
 - Added built-in **OAuth 2.1 + PKCE (`McpOAuthProvider`)** so ChatGPT users can click **Connect**, sign in on your Flint Dart app, and redirect straight back to ChatGPT without copying API keys.

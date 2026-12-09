@@ -116,6 +116,8 @@ class McpTool {
       'properties': <String, dynamic>{},
     },
     this.annotations,
+    this.requiredScopes = const <String>[],
+    this.preserveEmptyArgKeys = const <String>[],
   });
 
   final String name;
@@ -123,6 +125,15 @@ class McpTool {
   final Map<String, dynamic> inputSchema;
   final McpToolAnnotations? annotations;
   final McpToolHandler handler;
+
+  /// Optional OAuth/API-key scopes required on [McpToolContext.principal]
+  /// before executing this tool.
+  final List<String> requiredScopes;
+
+  /// Optional argument keys whose empty-string values (`""`) should be
+  /// preserved when `cleanEmptyOptionalStrings` is enabled on [McpServer]
+  /// (for example, passing `dueDate: ""` to clear a field).
+  final List<String> preserveEmptyArgKeys;
 
   Map<String, dynamic> toMcpJson() {
     final ann = annotations?.toJson();
@@ -158,6 +169,129 @@ class McpResource {
       if (description != null) 'description': description,
       'mimeType': mimeType,
     };
+  }
+}
+
+/// A parameterized read-only resource template exposed over MCP
+/// (`resources/templates/list` and dynamic `resources/read`).
+///
+/// Example `uriTemplate`: `'pulsehr://tasks/{taskId}'`.
+class McpResourceTemplate {
+  McpResourceTemplate({
+    required this.uriTemplate,
+    required this.name,
+    required this.reader,
+    this.description,
+    this.mimeType = 'application/json',
+  }) : _matcher = _compileTemplate(uriTemplate);
+
+  final String uriTemplate;
+  final String name;
+  final String? description;
+  final String mimeType;
+  final FutureOr<String> Function(
+    McpToolContext context,
+    Map<String, String> params,
+  ) reader;
+
+  final _CompiledUriTemplate _matcher;
+
+  /// Matches [uri] against [uriTemplate] and returns decoded template
+  /// parameters, or `null` if it does not match.
+  Map<String, String>? match(String uri) => _matcher.match(uri);
+
+  Map<String, dynamic> toMcpJson() {
+    return <String, dynamic>{
+      'uriTemplate': uriTemplate,
+      'name': name,
+      if (description != null) 'description': description,
+      'mimeType': mimeType,
+    };
+  }
+
+  static _CompiledUriTemplate _compileTemplate(String template) {
+    final paramNames = <String>[];
+    final buffer = StringBuffer('^');
+    final tokenPattern = RegExp(r'\{([a-zA-Z_][a-zA-Z0-9_]*)\}');
+    var cursor = 0;
+    for (final match in tokenPattern.allMatches(template)) {
+      if (match.start > cursor) {
+        buffer.write(RegExp.escape(template.substring(cursor, match.start)));
+      }
+      paramNames.add(match.group(1)!);
+      buffer.write('([^/]+)');
+      cursor = match.end;
+    }
+    if (cursor < template.length) {
+      buffer.write(RegExp.escape(template.substring(cursor)));
+    }
+    buffer.write(r'$');
+    return _CompiledUriTemplate(RegExp(buffer.toString()), paramNames);
+  }
+}
+
+class _CompiledUriTemplate {
+  const _CompiledUriTemplate(this.regex, this.paramNames);
+
+  final RegExp regex;
+  final List<String> paramNames;
+
+  Map<String, String>? match(String uri) {
+    final m = regex.firstMatch(uri);
+    if (m == null) return null;
+    final out = <String, String>{};
+    for (var i = 0; i < paramNames.length; i++) {
+      final raw = m.group(i + 1) ?? '';
+      try {
+        out[paramNames[i]] = Uri.decodeComponent(raw);
+      } catch (_) {
+        out[paramNames[i]] = raw;
+      }
+    }
+    return out;
+  }
+}
+
+/// Telemetry/audit event emitted after each MCP or Action tool execution.
+class McpToolCallEvent {
+  const McpToolCallEvent({
+    required this.toolName,
+    required this.args,
+    required this.context,
+    required this.result,
+    required this.duration,
+  });
+
+  final String toolName;
+  final Map<String, dynamic> args;
+  final McpToolContext context;
+  final McpToolResult result;
+  final Duration duration;
+}
+
+/// Helper utilities for normalizing LLM-supplied tool arguments.
+class McpArgs {
+  McpArgs._();
+
+  /// Strips `null` values and blank optional strings (`""` / whitespace-only)
+  /// that LLMs frequently send for unset optional parameters.
+  ///
+  /// Keys listed in [preserveEmptyKeys] retain empty strings (for example,
+  /// allowing `dueDate: ""` to explicitly clear a value).
+  static Map<String, dynamic> clean(
+    Map<String, dynamic> raw, {
+    Iterable<String> preserveEmptyKeys = const <String>[],
+  }) {
+    final keep = preserveEmptyKeys.toSet();
+    final out = <String, dynamic>{};
+    raw.forEach((key, value) {
+      if (value == null) return;
+      if (!keep.contains(key) && value is String && value.trim().isEmpty) {
+        return;
+      }
+      out[key] = value;
+    });
+    return out;
   }
 }
 
@@ -216,23 +350,36 @@ class McpSchema {
   static Map<String, dynamic> object(
     Map<String, Map<String, dynamic>> properties, {
     List<String> required = const <String>[],
+    String? description,
+    bool additionalProperties = false,
   }) {
     return <String, dynamic>{
       'type': 'object',
+      if (description != null) 'description': description,
       'properties': properties,
       if (required.isNotEmpty) 'required': required,
-      'additionalProperties': false,
+      'additionalProperties': additionalProperties,
     };
   }
 
   static Map<String, dynamic> string({
     String? description,
     List<String>? enumValues,
+    int? minLength,
+    int? maxLength,
+    String? pattern,
+    String? format,
+    String? defaultValue,
   }) {
     return <String, dynamic>{
       'type': 'string',
       if (description != null) 'description': description,
       if (enumValues != null) 'enum': enumValues,
+      if (minLength != null) 'minLength': minLength,
+      if (maxLength != null) 'maxLength': maxLength,
+      if (pattern != null) 'pattern': pattern,
+      if (format != null) 'format': format,
+      if (defaultValue != null) 'default': defaultValue,
     };
   }
 
@@ -240,37 +387,57 @@ class McpSchema {
     String? description,
     int? minimum,
     int? maximum,
+    int? defaultValue,
   }) {
     return <String, dynamic>{
       'type': 'integer',
       if (description != null) 'description': description,
       if (minimum != null) 'minimum': minimum,
       if (maximum != null) 'maximum': maximum,
+      if (defaultValue != null) 'default': defaultValue,
     };
   }
 
-  static Map<String, dynamic> number({String? description}) {
+  static Map<String, dynamic> number({
+    String? description,
+    num? minimum,
+    num? maximum,
+    num? defaultValue,
+  }) {
     return <String, dynamic>{
       'type': 'number',
       if (description != null) 'description': description,
+      if (minimum != null) 'minimum': minimum,
+      if (maximum != null) 'maximum': maximum,
+      if (defaultValue != null) 'default': defaultValue,
     };
   }
 
-  static Map<String, dynamic> boolean({String? description}) {
+  static Map<String, dynamic> boolean({
+    String? description,
+    bool? defaultValue,
+  }) {
     return <String, dynamic>{
       'type': 'boolean',
       if (description != null) 'description': description,
+      if (defaultValue != null) 'default': defaultValue,
     };
   }
 
   static Map<String, dynamic> array(
     Map<String, dynamic> items, {
     String? description,
+    int? minItems,
+    int? maxItems,
+    bool? uniqueItems,
   }) {
     return <String, dynamic>{
       'type': 'array',
       'items': items,
       if (description != null) 'description': description,
+      if (minItems != null) 'minItems': minItems,
+      if (maxItems != null) 'maxItems': maxItems,
+      if (uniqueItems != null) 'uniqueItems': uniqueItems,
     };
   }
 }
