@@ -1,5 +1,10 @@
 # Changelog
 
+## 0.3.1 - 2026-12-11
+
+- Fixed OAuth 2.1 authorization pages being served as plain text by explicitly returning HTML responses for the sign-in page and invalid-credentials retry page.
+- Added optional `authorizePageComponent` support so Flint apps can render OAuth authorization and consent through their registered Flint UI page; the built-in HTML page remains the default.
+
 ## 0.3.0 - 2026-12-09
 
 - Added **MCP protocol version negotiation** (`2025-06-18`, `2025-03-26`, `2024-11-05`) with `Mcp-Protocol-Version` response/CORS headers.

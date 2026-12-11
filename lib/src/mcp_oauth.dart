@@ -69,6 +69,7 @@ class McpOAuthProvider {
     this.authCodeTtl = const Duration(minutes: 5),
     this.requirePkce = true,
     this.oauthPathPrefix = '/oauth',
+    this.authorizePageComponent,
     List<McpOAuthClient> staticClients = const <McpOAuthClient>[],
   }) {
     if (signingSecret.trim().length < 16) {
@@ -90,6 +91,11 @@ class McpOAuthProvider {
   final Duration authCodeTtl;
   final bool requirePkce;
   final String oauthPathPrefix;
+
+  /// Optional Flint UI component used to render the OAuth authorization page.
+  /// The component receives OAuth form fields as props. When omitted, the
+  /// adapter serves its built-in HTML authorization page.
+  final String? authorizePageComponent;
 
   final Map<String, McpOAuthClient> _clients = <String, McpOAuthClient>{};
   final Map<String, _AuthCodeRecord> _codes = <String, _AuthCodeRecord>{};

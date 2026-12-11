@@ -457,18 +457,36 @@ extension McpFlintAdapter on McpServer {
         );
       }
 
-      final html = oauth.renderAuthorizeHtml(
-        actionPath: '$oauthPrefix/authorize',
-        clientName: client.clientName,
-        clientId: clientId,
-        redirectUri: redirectUri,
-        scope: scope,
-        state: state,
-        codeChallenge: codeChallenge,
-        codeChallengeMethod: codeChallengeMethod,
+      final pageComponent = oauth.authorizePageComponent?.trim();
+      if (pageComponent != null && pageComponent.isNotEmpty) {
+        return res.flintPage(
+          pageComponent,
+          title: 'Connect ${oauth.appName}',
+          props: <String, dynamic>{
+            'actionPath': '$oauthPrefix/authorize',
+            'clientName': client.clientName,
+            'clientId': clientId,
+            'redirectUri': redirectUri,
+            'scope': scope,
+            'state': state,
+            'codeChallenge': codeChallenge,
+            'codeChallengeMethod': codeChallengeMethod,
+          },
+        );
+      }
+      return await res.respond(
+        oauth.renderAuthorizeHtml(
+          actionPath: '$oauthPrefix/authorize',
+          clientName: client.clientName,
+          clientId: clientId,
+          redirectUri: redirectUri,
+          scope: scope,
+          state: state,
+          codeChallenge: codeChallenge,
+          codeChallengeMethod: codeChallengeMethod,
+        ),
+        type: RespondType.html,
       );
-      res.raw.headers.contentType = ContentType.html;
-      return res.send(html);
     });
 
     // OAuth 2.1 Authorization Endpoint (POST verifies credentials & redirects back)
@@ -501,20 +519,42 @@ extension McpFlintAdapter on McpServer {
 
       final principal = await oauth.verifyCredentials(email, password);
       if (principal == null) {
-        final html = oauth.renderAuthorizeHtml(
-          actionPath: '$oauthPrefix/authorize',
-          clientName: client.clientName,
-          clientId: clientId,
-          redirectUri: redirectUri,
-          scope: scope,
-          state: state,
-          codeChallenge: codeChallenge,
-          codeChallengeMethod: codeChallengeMethod,
-          errorMessage: 'Invalid email or password. Please try again.',
-          emailPrefill: email,
+        final pageComponent = oauth.authorizePageComponent?.trim();
+        if (pageComponent != null && pageComponent.isNotEmpty) {
+          return res.flintPage(
+            pageComponent,
+            title: 'Connect ${oauth.appName}',
+            status: HttpStatus.unauthorized,
+            props: <String, dynamic>{
+              'actionPath': '$oauthPrefix/authorize',
+              'clientName': client.clientName,
+              'clientId': clientId,
+              'redirectUri': redirectUri,
+              'scope': scope,
+              'state': state,
+              'codeChallenge': codeChallenge,
+              'codeChallengeMethod': codeChallengeMethod,
+              'errorMessage': 'Invalid email or password. Please try again.',
+              'emailPrefill': email,
+            },
+          );
+        }
+        return await res.respond(
+          oauth.renderAuthorizeHtml(
+            actionPath: '$oauthPrefix/authorize',
+            clientName: client.clientName,
+            clientId: clientId,
+            redirectUri: redirectUri,
+            scope: scope,
+            state: state,
+            codeChallenge: codeChallenge,
+            codeChallengeMethod: codeChallengeMethod,
+            errorMessage: 'Invalid email or password. Please try again.',
+            emailPrefill: email,
+          ),
+          status: HttpStatus.unauthorized,
+          type: RespondType.html,
         );
-        res.raw.headers.contentType = ContentType.html;
-        return res.status(HttpStatus.unauthorized).send(html);
       }
 
       final scopes = scope

@@ -85,6 +85,15 @@ Future<void> main() async {
    - **Bearer / API Key Header**: `Authorization: Bearer <key>` or `X-API-Key: <key>`.
    - **URL Token (optional)**: Enable `allowPathToken: true` and use `https://api.example.com/mcp/<key>`.
 
+OAuth authorization pages use the package's built-in HTML by default. To render
+the page with Flint UI, register a Flint page component in your app and set
+`authorizePageComponent` on `McpOAuthProvider` to that component's registry key.
+The page receives `actionPath`, `clientName`, `clientId`, `redirectUri`,
+`scope`, `state`, `codeChallenge`, and `codeChallengeMethod` props. After a
+failed sign-in it also receives `errorMessage` and `emailPrefill`. It should
+submit the OAuth values with the user's credentials to `actionPath` using a
+standard HTML form.
+
 ### Option 2: ChatGPT Custom GPT Action (OpenAPI)
 1. In ChatGPT (**Explore GPTs → Create → Configure → Actions → Create new action**):
    - Click **Import from URL** and enter `https://api.example.com/mcp/openapi.json`.
